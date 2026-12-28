@@ -1,3 +1,5 @@
+import sys
+from .monitor_incidents import record_monitor_incident
 from .monitor_lock import exclusive_monitor_lock
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -12,11 +14,15 @@ from .paper_startup import inspect_paper_startup
 from .paper_database import initialize_paper_database
 from .sqlite_daily_risk import initialize_daily_risk_day
 from .persistent_market_monitor import (
-    run_monitor,
+    _run_monitor_locked,
     revoke_heartbeat,
 )
 from .sqlite_monitor_heartbeat import (
     check_monitor_heartbeat_for_open,
+)
+from .exit_only_health import (
+    record_exit_only_health_check,
+    clear_exit_only_health_check,
 )
 
 
@@ -102,6 +108,7 @@ def validate_open_position_recovery(
     }
 
 
+
 def run_exit_only_monitor(db_path, cycles=3, interval_seconds=5):
     """Monitor an overnight paper position without allowing new entries.
 
@@ -120,36 +127,62 @@ def run_exit_only_monitor(db_path, cycles=3, interval_seconds=5):
 
     count = 0
 
-    while cycles == 0 or count < cycles:
-        # This function checks a fresh validated market price,
-        # evaluates the stop, and never creates a heartbeat.
-        result = check_exit_only_position(db_path)
+    try:
+        # Clear any heartbeat left by an earlier crashed monitor.
+        clear_exit_only_health_check(db_path)
 
-        count += 1
+        while cycles == 0 or count < cycles:
 
-        print(
-            f"Recovery check {count}: "
-            f"mark={result['mark_price']} USDT | "
-            f"stop={result['stop_status']}",
-            flush=True,
-        )
+            # Fetch validated market data and evaluate the stop.
+            result = check_exit_only_position(db_path)
+            status = result["stop_status"]
 
-        if result["stop_status"] == "SETTLED":
+            if status == "HOLD":
+                # Only a successful check of an existing position
+                # may create an exit-only health heartbeat.
+                record_exit_only_health_check(db_path, result)
+
+            elif status == "SETTLED":
+                # The position has closed.
+                clear_exit_only_health_check(db_path)
+
+            else:
+                raise RuntimeError(
+                    f"Unexpected exit-only status: {status}"
+                )
+
+            count += 1
+
             print(
-                "OVERNIGHT PAPER POSITION CLOSED | "
-                f"Balance: {result['settlement_balance_usdt']} USDT",
+                f"Recovery check {count}: "
+                f"mark={result['mark_price']} USDT | "
+                f"stop={status}",
                 flush=True,
             )
-            print(
-                "Daily reconciliation required before new entries.",
-                flush=True,
-            )
-            break
 
-        if cycles == 0 or count < cycles:
-            time.sleep(interval_seconds)
+            if status == "SETTLED":
+                print(
+                    "OVERNIGHT PAPER POSITION CLOSED | "
+                    f"Balance: {result['settlement_balance_usdt']} USDT",
+                    flush=True,
+                )
+                print(
+                    "Daily reconciliation required before new entries.",
+                    flush=True,
+                )
+                break
+
+            if cycles == 0 or count < cycles:
+                time.sleep(interval_seconds)
+
+    finally:
+        # Also runs on normal shutdown, errors and Ctrl+C.
+        # Abrupt process termination is detected separately
+        # using the monitor process lock.
+        clear_exit_only_health_check(db_path)
 
     return count
+
 
 
 def start_safe_monitor(db_path, cycles=3, interval_seconds=5):
@@ -218,16 +251,72 @@ def start_safe_monitor(db_path, cycles=3, interval_seconds=5):
             print("Monitor process lock: ACQUIRED")
             print("Starting market monitor...")
 
-            return run_monitor(
+            return _run_monitor_locked(
                 database_path=db,
                 cycles=cycles,
                 interval_seconds=interval_seconds,
             )
 
         finally:
-            # Revoke authorization before releasing the lock.
-            # Also runs on normal shutdown, errors, or Ctrl+C.
-            revoke_heartbeat(db)
+            # Revoke authorization before releasing the lock
+            try:
+                revoke_heartbeat(db)
+
+            finally:
+                # An open position must not be left unmonitored
+                # without recording a critical incident
+                try:
+
+                    # Identify why the monitor stopped.
+                    failure = sys.exc_info()[1]
+
+                    if failure is None:
+                        reason = (
+                            "Monitor stopped normally while "
+                            "a paper position remains open."
+                        )
+                    else:
+                        # Follow the exception chain to find
+                        # the original underlying failure.
+                        root_cause = failure
+
+                        for _ in range(8):
+                            if root_cause.__cause__ is None:
+                                break
+                            root_cause = root_cause.__cause__
+
+                        detail = str(root_cause).strip()
+
+                        reason = (
+                            f"{type(root_cause).__name__}: "
+                            f"{detail[:200]}"
+                        )
+
+                    incident = record_monitor_incident(
+                        db,
+                        reason,
+                    )
+
+
+                    if incident is not None:
+                        print(
+                            "CRITICAL INCIDENT RECORDED: "
+                            "Open position requires attention.",
+                            file=sys.stderr,
+                            flush=True
+                        )
+                except Exception as alert_error:
+                    print(
+                        "CRITICAL: Incident logging failed: "
+                        f"{type(alert_error).__name__}. "
+                        "Manual review required.",
+                        file=sys.stderr,
+                        flush=True
+                    )
+
+
+
+
 
 
 def main():

@@ -1,6 +1,7 @@
 
 import fcntl
 import os
+import time
 from pathlib import Path
 from multiprocessing import get_context
 from tempfile import TemporaryDirectory
@@ -46,10 +47,11 @@ def monitor_is_running(database_path):
         os.close(fd)
 
 
-def hold_test_monitor(db, ready, release):
+def hold_test_monitor(db, ready):
     with exclusive_monitor_lock(db):
         ready.set()
-        release.wait(15)
+        # The parent terminates this process. Avoid leaving a dead Event waiter.
+        time.sleep(15)
 
 
 def main():
@@ -65,11 +67,10 @@ def main():
 
         ctx = get_context("fork")
         ready = ctx.Event()
-        release = ctx.Event()
 
         process = ctx.Process(
             target=hold_test_monitor,
-            args=(db, ready, release),
+            args=(db, ready),
         )
 
         process.start()
@@ -92,12 +93,11 @@ def main():
 
             assert not monitor_is_running(db)
             print("After monitor crash: BLOCKED")
-
+            with exclusive_monitor_lock(db):
+                assert monitor_is_running(db)
+            print("Replacement monitor: LOCK ACQUIRED")
 
         finally:
-
-            release.set()
-
             if process.is_alive():
                 process.terminate()
 
@@ -105,14 +105,11 @@ def main():
 
             if process.is_alive():
                 process.kill()
-
                 process.join(timeout=3)
 
             if process.is_alive():
                 raise RuntimeError(
-
                     "Test process could not be stopped."
-
                 )
 
     print("MONITOR LIVENESS TEST: PASSED")

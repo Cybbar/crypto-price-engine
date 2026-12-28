@@ -19,6 +19,14 @@ from .atomic_trade_settlement import settle_position
 from .sqlite_equity_monitor import monitor_account_equity
 
 
+def stop_triggered(direction, stop, mark):
+    if direction == "long":
+        return mark <= stop
+    if direction == "short":
+        return mark >= stop
+    raise RuntimeError("Invalid position direction.")
+
+
 def evaluate_stop_exit(db_path, mark_price):
     path = Path(db_path)
 
@@ -59,14 +67,7 @@ def evaluate_stop_exit(db_path, mark_price):
     if not stop.is_finite() or stop <= 0:
         raise RuntimeError("Invalid saved stop price.")
 
-    if direction == "long":
-        triggered = mark <= stop
-    elif direction == "short":
-        triggered = mark >= stop
-    else:
-        raise RuntimeError("Invalid position direction.")
-
-    if not triggered:
+    if not stop_triggered(direction, stop, mark):
         return "HOLD", None
 
     # Settle the paper trade at the observed mark price,

@@ -106,6 +106,12 @@ def load_data():
     if (candles[price_columns] <= 0).any().any():
         raise ValueError("Non-positive candle prices.")
 
+    if (
+        (candles["high"] < candles[["open", "close", "low"]].max(axis=1))
+        | (candles["low"] > candles[["open", "close", "high"]].min(axis=1))
+    ).any():
+        raise ValueError("Invalid OHLC candles detected.")
+
     df = candles.merge(
         regimes[required_regimes],
         on="timestamp",
@@ -119,6 +125,10 @@ def load_data():
 
     if df.empty:
         raise ValueError("No matching candle and regime data.")
+
+    # A missing bar can otherwise turn the next open into a delayed entry.
+    if not df["timestamp"].diff().iloc[1:].eq(pd.Timedelta(hours=1)).all():
+        raise ValueError("Merged data has missing hourly candles.")
 
     if not np.isfinite(
         df[["atr_14", "adx_14", "ema_20", "ema_50"]]
@@ -420,7 +430,8 @@ def calculate_max_drawdown(returns):
 
     equity = (1 + returns / 100).cumprod()
 
-    running_peak = equity.cummax()
+    # The starting balance is a peak even when the first trade loses.
+    running_peak = equity.cummax().clip(lower=1.0)
 
     drawdown = (
         equity / running_peak - 1

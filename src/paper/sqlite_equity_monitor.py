@@ -11,7 +11,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .sqlite_daily_risk import DAILY_LOSS_LIMIT
+from .sqlite_daily_risk import daily_equity_floor
 
 
 def _decimal(value, label, *, positive=False):
@@ -84,7 +84,7 @@ def monitor_account_equity(db_path, mark_price=None):
                 raise RuntimeError("Invalid position direction; monitoring blocked.")
 
         equity = cash + unrealized
-        floor = starting_equity * (Decimal("1") - DAILY_LOSS_LIMIT)
+        floor = daily_equity_floor(starting_equity)
         if equity <= floor and not locked:
             conn.execute("UPDATE daily_risk SET locked = 1 WHERE id = 1")
             locked = 1

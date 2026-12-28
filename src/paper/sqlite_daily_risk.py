@@ -16,6 +16,10 @@ from .paper_database import initialize_paper_database
 DAILY_LOSS_LIMIT = Decimal("0.015")  # provisional 1.5% paper-account limit
 
 
+def daily_equity_floor(starting_equity):
+    return starting_equity * (Decimal("1") - DAILY_LOSS_LIMIT)
+
+
 def _utc_date():
     return datetime.now(timezone.utc).date().isoformat()
 
@@ -117,7 +121,7 @@ def check_daily_risk_for_open(conn, account_equity, estimated_stop_loss):
     except ValueError:
         return False, "Invalid daily risk inputs; opening blocked."
 
-    floor = starting * (Decimal("1") - DAILY_LOSS_LIMIT)
+    floor = daily_equity_floor(starting)
     if current <= floor:
         conn.execute("UPDATE daily_risk SET locked=1 WHERE id=1")
         return False, "Daily loss limit reached; locked until reconciliation next day."

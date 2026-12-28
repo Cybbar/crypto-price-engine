@@ -6,7 +6,7 @@ Use only with the schema in paper_database.py (version 1).
 """
 
 import sqlite3
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -16,21 +16,10 @@ from .sqlite_daily_risk import initialize_daily_risk_day, check_daily_risk_for_o
 from .sqlite_monitor_heartbeat import check_monitor_heartbeat_for_open, record_verified_equity_check
 from .monitor_liveness import monitor_is_running
 
-FEE_RATE = Decimal("0.001")       # Experimental fee, per side
-SLIPPAGE_RATE = Decimal("0.0005")  # Experimental adverse slippage, per side
-MAX_LEVERAGE = Decimal("3")
-MAX_RISK_FRACTION = Decimal("0.005")
-PRECISION = Decimal("0.00000001")
-
-
-def positive_decimal(value, label):
-    try:
-        result = Decimal(str(value))
-    except (InvalidOperation, TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid {label}.") from exc
-    if not result.is_finite() or result <= 0:
-        raise ValueError(f"{label} must be positive and finite.")
-    return result
+from .entry_costs import (
+    FEE_RATE, SLIPPAGE_RATE, PRECISION, MAX_LEVERAGE, MAX_RISK_FRACTION,
+    entry_prices, positive_decimal,
+)
 
 
 def open_paper_position(db_path, position_id, direction, entry_price, stop_price, quantity_btc):
@@ -48,27 +37,11 @@ def open_paper_position(db_path, position_id, direction, entry_price, stop_price
     if direction not in ("long", "short"):
         raise ValueError("Direction must be long or short.")
 
-    market_entry = positive_decimal(entry_price, "entry price")
     stop = positive_decimal(stop_price, "stop price")
-    quantity = positive_decimal(quantity_btc, "BTC quantity")
-
-    if direction == "long":
-        fill = market_entry * (1 + SLIPPAGE_RATE)
-        stop_fill = stop * (1 - SLIPPAGE_RATE)
-        if stop >= market_entry:
-            raise ValueError("Long stop must be below the entry price.")
-        loss_at_stop = (fill - stop_fill) * quantity
-    else:
-        fill = market_entry * (1 - SLIPPAGE_RATE)
-        stop_fill = stop * (1 + SLIPPAGE_RATE)
-        if stop <= market_entry:
-            raise ValueError("Short stop must be above the entry price.")
-        loss_at_stop = (stop_fill - fill) * quantity
-
-    notional = fill * quantity
-    open_fee = (notional * FEE_RATE).quantize(PRECISION, rounding=ROUND_HALF_UP)
-    stop_fee = (stop_fill * quantity * FEE_RATE).quantize(PRECISION, rounding=ROUND_HALF_UP)
-    estimated_stop_loss = loss_at_stop + open_fee + stop_fee
+    quote = entry_prices(direction, entry_price, stop).quote(quantity_btc)
+    fill, quantity = quote.fill, quote.quantity
+    notional, open_fee = quote.notional, quote.fee
+    estimated_stop_loss = quote.stop_loss
 
     with sqlite3.connect(path, timeout=10) as conn:
         conn.execute("PRAGMA foreign_keys = ON")
@@ -147,6 +120,8 @@ def open_paper_position(db_path, position_id, direction, entry_price, stop_price
 
 
 def main():
+    from .monitor_lock import exclusive_monitor_lock
+
     print("ATOMIC PAPER OPEN/CLOSE TEST")
     print("-" * 40)
     with TemporaryDirectory() as directory:
@@ -181,7 +156,8 @@ def main():
         with patch("src.paper.live_equity_check.fetch_validated_mark_price",
                    return_value=(Decimal("100000"), 0.5)):
             record_verified_equity_check(path)
-        opened = open_paper_position(path, "demo001", "long", "100000", "98000", "0.002")
+        with exclusive_monitor_lock(path):
+            opened = open_paper_position(path, "demo001", "long", "100000", "98000", "0.002")
         print("Open position:", opened["position_id"])
         print("Entry fill:", opened["filled_entry_price"])
         print("Opening fee:", opened["opening_fee_usdt"], "USDT")
@@ -217,7 +193,8 @@ def main():
         with patch("src.paper.live_equity_check.fetch_validated_mark_price",
                    return_value=(Decimal("100000"), 0.5)):
             record_verified_equity_check(path)
-        open_paper_position(path, "gapdemo", "long", "100000", "98000", "0.002")
+        with exclusive_monitor_lock(path):
+            open_paper_position(path, "gapdemo", "long", "100000", "98000", "0.002")
         settle_position(path, "gapdemo", "90000")
         try:
             open_paper_position(path, "aftergap", "long", "100000", "98000", "0.002")
