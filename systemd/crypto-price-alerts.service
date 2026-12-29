@@ -1,0 +1,15 @@
+[Unit]
+Description=Price Engine desktop alerts for paper research
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+WorkingDirectory=%h/crypto-price-engine
+ExecStart=%h/crypto-price-engine/.venv/bin/python -B -u -m src.desktop_alerts
+Restart=on-failure
+RestartSec=20
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

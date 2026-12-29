@@ -12,6 +12,7 @@ import pandas as pd
 
 from .signal_inputs import hourly_history
 from .volatility_forecast import HORIZONS, HOUR, errors, forecast, validate_opens
+from .volatility_status import REPORT, WINDOW, Comparison, Horizon, Snapshot
 
 
 def download(url):
@@ -69,6 +70,7 @@ def score(records, opens):
     """Actuals depend on the two boundary prices, never on a refitted model."""
     if (records.empty or records.duplicated(["start", "hours"]).any()
             or not records.groupby("start").size().eq(len(HORIZONS)).all()
+            or not records.groupby("start").issued.nunique().eq(1).all()
             or not records.hours.isin(HORIZONS).all()
             or not (records.issued.dt.floor("h") + HOUR == records.start).all()
             or not records.start.sub(HOUR).isin(opens.index).all()
@@ -97,6 +99,42 @@ def summarize(scored, prices_through):
     return pd.DataFrame(summary)
 
 
+def compare(rows):
+    if rows.empty:
+        return None
+    metrics = errors(rows)
+    if np.isnan(metrics["gain_pct"]):
+        metrics["gain_pct"] = None
+    return Comparison(**{key: metrics[key] for key in Comparison.model_fields})
+
+
+def validation_snapshot(scored, prices_through):
+    """Keep the first 30 days fixed even as cumulative scores keep growing."""
+    first, latest = scored.start.min(), scored.start.max()
+    review_end = first + WINDOW
+    pending = scored.actual_bp.isna()
+    horizons = []
+    for hours, group in scored.groupby("hours"):
+        last = group.loc[group.start == latest].iloc[0]
+        complete = group.dropna(subset=["actual_bp"])
+        review = complete.loc[complete.start < review_end]
+        # Anchor to time, not row position. Gaps must not shift later samples.
+        aligned = (review.start - first) % (hours * HOUR) == pd.Timedelta(0)
+        horizons.append(Horizon(
+            hours=hours, latest_model_bp=last.model_bp, latest_benchmark_bp=last.benchmark_bp,
+            completed=len(complete), pending=len(group) - len(complete),
+            review=compare(review), non_overlapping=compare(review.loc[aligned]),
+        ))
+    return Snapshot(
+        first_start=first, latest_start=latest, prices_through=prices_through,
+        latest_issued=scored.loc[scored.start == latest, "issued"].max(),
+        next_outcome=scored.loc[pending, "end"].min() if pending.any() else None,
+        starts=scored.start.nunique(),
+        review_starts=scored.loc[scored.start < review_end, "start"].nunique(),
+        horizons=horizons,
+    )
+
+
 def replace_csv(frame, path):
     temp = path.with_suffix(".tmp")
     frame.to_csv(temp, index=False)
@@ -107,10 +145,38 @@ def utc_now():
     return pd.Timestamp.now(tz="UTC")
 
 
+def read_issued(directory):
+    """Check the published history before allowing a new start to be appended."""
+    previous = directory / "scores.csv"
+    files = sorted((directory / "issued").glob("*.csv"))
+    if not files:
+        if previous.exists():
+            raise ValueError("Previously scored forecasts are missing")
+        return None
+    fields = ["issued", "start", "hours", "benchmark_bp", "model_bp"]
+    options = dict(parse_dates=["issued", "start"], date_format="ISO8601",
+                   converters={"model_bp": float, "benchmark_bp": float}, usecols=fields)
+    batches = []
+    for path in files:
+        batch = pd.read_csv(path, **options)
+        if (len(batch) != len(HORIZONS) or batch.start.nunique() != 1
+                or path.stem != batch.start.iloc[0].strftime("%Y%m%dT%H")):
+            raise ValueError("Invalid hourly forecast file")
+        batches.append(batch)
+    records = pd.concat(batches, ignore_index=True)
+    if previous.exists():
+        prior = pd.read_csv(previous, **options)
+        # Compare only the immutable issued fields. End prices may have just arrived.
+        if len(records) < len(prior) or not (records.iloc[:len(prior)][fields] == prior[fields]).all().all():
+            raise ValueError("Previously scored forecasts were removed, reordered or changed")
+    return records
+
+
 def run(directory, offline=False, *, now=utc_now):
     archive = directory / "issued"
     if not archive.is_dir() and any(p.name != ".lock" for p in directory.iterdir()):
         raise ValueError("Use an empty directory or an existing forecast log")
+    records = read_issued(directory)
     opens = hourly_history().open
     cutoff = len(opens)
     path = directory / "opens.csv"
@@ -127,20 +193,23 @@ def run(directory, offline=False, *, now=utc_now):
         if not destination.exists():
             values = issue(opens, now)
             replace_csv(values, destination)
+            records = values if records is None else pd.concat([records, values], ignore_index=True)
             print(f"Recorded forecasts for {target}.")
         else:
             print(f"Preserved existing forecasts for {target}.")
 
-    files = sorted(archive.glob("*.csv"))
-    if not files:
+    if records is None:
         raise ValueError("No recorded forecasts available")
-    records = pd.concat([pd.read_csv(p, parse_dates=["issued", "start"],
-                                     converters={"model_bp": float, "benchmark_bp": float}) for p in files],
-                        ignore_index=True)
     scored = score(records, opens)
     summary = summarize(scored, opens.index[-1])
+    snapshot = validation_snapshot(scored, opens.index[-1])
     replace_csv(scored, directory / "scores.csv")
     replace_csv(summary, directory / "summary.csv")
+    # Publish one complete snapshot so readers never have to join changing CSVs.
+    path = directory / REPORT.name
+    temp = path.with_suffix(".tmp")
+    temp.write_text(snapshot.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    temp.replace(path)
     print("Prospective forecasts only. n counts completed observations.")
     print(f"Prices through {opens.index[-1]}. Latest forecast start {scored.start.max()}.")
     display = summary.reindex(columns=["hours", "n", "pending", "missed_starts",

@@ -1,0 +1,9 @@
+# Direction by market regime · fixed historical screen
+
+This offline study uses previously examined BTCUSDT perpetual history from January 2020 through December 27, 2026. It evaluates one 24-hour holding period. No account or forecast log is involved.
+
+1. Rebuild the existing hourly features at the candle close. ADX(14) below 20 denotes ranging, 20 to below 25 transitioning and at least 25 trending. High volatility starts at 1.5 times the trailing 168-hour median of the 24-hour standard deviation of log returns, including the current estimate. Skip undefined values and tied EMAs.
+2. Test all six combinations and the unfiltered reference on the same eligible history. Follow means buying with EMA20 above EMA50 and selling with EMA20 below EMA50. Reverse switches the sides. Weight each side equally. Use the next hourly open through the open 24 hours later. Exclude incomplete outcomes and signals whose outcome reaches across January 1, 2024.
+3. Use the [signal study](signal-study-protocol.md) cost convention, signed funding and month-clustered two-sided tests on the gross effect. Apply Holm correction to seven contrasts. The two directions are opposite signs of one gross contrast. Report both net effects after subtracting 30 bp per round trip.
+4. Require 30 observations and 24 months per side, at least 10 observations per side per era, adjusted p below 0.05, consistent gross sign, and positive net mean overall and in each era in the same direction. Also require positive net means for that direction in at least 18 of 24 UTC entry-hour schedules. Each schedule uses non-overlapping 24-hour intervals. Schedules share history and provide a sensitivity check only.
+5. Report every result. Overlapping hours do not form a portfolio. The screen can nominate a research lead only. It does not test for a difference between regimes or establish profitability.

@@ -5,6 +5,7 @@ No exchange orders are placed. The daily risk state must already exist.
 """
 
 import argparse
+import os
 import sqlite3
 import time
 from decimal import Decimal
@@ -345,7 +346,18 @@ def main():
     if args.db is None:
         self_test()
     else:
-        run_monitor(args.db, args.cycles, args.interval)
+        from .live_equity_check import PriceFeedUnavailable, mark_price_session
+
+        try:
+            with mark_price_session():
+                run_monitor(args.db, args.cycles, args.interval)
+        except RuntimeError as exc:
+            # Normal monitoring wraps the feed error after revoking its heartbeat.
+            # Exit-only monitoring propagates it directly. Never retry cleanup errors.
+            if isinstance(exc, PriceFeedUnavailable) or isinstance(exc.__cause__, PriceFeedUnavailable):
+                print("Public mark-price connection unavailable. Monitor stopped.", flush=True)
+                raise SystemExit(os.EX_TEMPFAIL) from exc
+            raise
 
 
 if __name__ == "__main__":

@@ -1,0 +1,17 @@
+[Unit]
+Description=BTC/USDT paper account mark-price and stop monitor
+StartLimitIntervalSec=300
+StartLimitBurst=7
+
+[Service]
+Type=exec
+WorkingDirectory=%h/crypto-price-engine
+ExecStart=%h/crypto-price-engine/.venv/bin/python -B -u -m src.paper.persistent_market_monitor --db data/paper/paper_account.sqlite3 --cycles 0 --interval 5
+# Only a transport outage (EX_TEMPFAIL) triggers a new, fully checked run.
+RestartForceExitStatus=75
+RestartSec=30
+# Let the runner revoke the heartbeat and record any open-position incident.
+KillSignal=SIGINT
+TimeoutStopSec=45
+NoNewPrivileges=yes
+UMask=0077

@@ -14,3 +14,13 @@ __pycache__/
 *.sqlite3*
 *.db
 *.db-*
+
+# UI build workspace
+/frontend/node_modules/
+
+# Machine-specific credentials and local tool settings
+/.aws/
+/.codex/
+/.agents/
+*.pem
+*.key

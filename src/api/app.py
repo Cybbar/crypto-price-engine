@@ -1,3 +1,9 @@
+from typing import Literal
+from fastapi import Query
+from src.api import lab
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from src.api import dashboard
 from src.paper.incident_reader import read_incident_summaries
 from fastapi import FastAPI
 import sqlite3
@@ -6,6 +12,7 @@ from fastapi import HTTPException
 from datetime import date, datetime, timezone
 from src.paper.monitor_liveness import monitor_is_running
 from src.paper.sqlite_monitor_heartbeat import MAX_HEARTBEAT_AGE_SECONDS
+from src.data.volatility_status import REPORT as FORECAST_REPORT, read_status
 
 app = FastAPI(
     title="Crypto Price Engine API",
@@ -28,6 +35,17 @@ def health_check():
 ROOT = Path(__file__).resolve().parents[2]
 
 PAPER_DB = ROOT / "data" / "paper" / "paper_account.sqlite3"
+STATIC = Path(__file__).with_name("static")
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.get("/forecast-status")
+def get_forecast_status():
+    """Read the prospective research snapshot without accessing the paper account."""
+    try:
+        return read_status(FORECAST_REPORT, datetime.now(timezone.utc))
+    except (OSError, ValueError, OverflowError):
+        raise HTTPException(status_code=503, detail="Forecast snapshot unavailable.") from None
 
 
 @app.get("/account")
@@ -318,3 +336,60 @@ def get_monitor_status():
             status_code=503,
             detail="Monitoring status unavailable.",
         )
+
+
+@app.get("/", include_in_schema=False)
+def overview():
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/market-data")
+def get_market_data(cached: bool = False):
+    """Public hourly candles with a labeled local fallback."""
+    result = dashboard.available(dashboard.local_market if cached else dashboard.market)
+    if result is None:
+        raise HTTPException(status_code=503, detail="Market data unavailable.")
+    return result
+
+
+@app.get("/dashboard-data")
+def get_dashboard_data():
+    """Independent panels stay available when a report or account is missing."""
+    now = datetime.now(timezone.utc)
+    return {
+        "as_of": now,
+        "paper": dashboard.available(dashboard.paper, PAPER_DB),
+        "alerts": dashboard.available(dashboard.desktop_status, now),
+        "breakout": dashboard.available(dashboard.breakout, now),
+        "performance": dashboard.available(dashboard.performance),
+        "forecast": dashboard.available(read_status, FORECAST_REPORT, now),
+    }
+
+
+@app.get("/simulation")
+def simulation(
+    window: Literal["full", "since_2022"] = "full",
+    policy: Literal["original", "half", "drawdown", "rolling", "adaptive"] = "rolling",
+    atr: float = Query(2, ge=0.5, le=5),
+    cash: int = Query(1000, ge=100, le=1_000_000),
+):
+    """Run a historical daily breakout account in memory."""
+    result = dashboard.available(lab.run, window, policy, atr, cash)
+    if result is None:
+        raise HTTPException(503, "Historical replay inputs are missing or inconsistent.")
+    return result
+
+
+@app.get("/risk-quote")
+def risk_quote(
+    side: Literal["long", "short"],
+    price: float = Query(gt=0, le=1e8),
+    stop: float = Query(gt=0, le=1e8),
+    balance: float = Query(ge=1, le=1e8),
+    risk: float = Query(gt=0, le=0.5),
+):
+    """Illustrative position sizing only. Never authorizes an entry."""
+    result = dashboard.available(lab.quote, side, price, stop, balance, risk)
+    if result is None:
+        raise HTTPException(422, "Check the stop direction and minimum size.")
+    return result

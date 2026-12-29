@@ -58,9 +58,12 @@ The following commands check the installed entry, recent executions and the late
 
 ```bash
 .venv/bin/python -B -m src.data.volatility_schedule status
+.venv/bin/python -B -m src.data.volatility_status
 tail -n 20 reports/volatility-collector.log
 cat reports/volatility_forward/summary.csv
 ```
+
+Each completed run also publishes `validation.json`. The [first prospective review](forward-validation.md) uses a fixed 30-day window, while the CSV summary includes all saved starts. The status command calculates freshness at read time. A rescore of old prices cannot clear a stale status.
 
 On Ubuntu, use `.venv/bin/python -B -m src.data.volatility_schedule install` to set up the same job in a new checkout. The installer validates the crontab with `crontab -n` and checks existing entries before and after updating. Repeating the command preserves the existing job. To stop collection, use `.venv/bin/python -B -m src.data.volatility_schedule remove` from the original checkout. This leaves saved forecasts in place. Remove the job before moving the checkout because the entry uses its absolute path.
 

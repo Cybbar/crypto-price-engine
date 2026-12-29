@@ -1,0 +1,16 @@
+[Unit]
+Description=Crypto Price Engine local dashboard
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+WorkingDirectory=%h/crypto-price-engine
+ExecStart=%h/crypto-price-engine/.venv/bin/python -B -m uvicorn src.api.app:app --host 127.0.0.1 --port 8000 --no-access-log
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

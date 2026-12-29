@@ -136,13 +136,18 @@ class Position:
         }
 
 
-def try_open(number, signal, bar, cash, floor, stop_atr, target_atr, step):
+def try_open(number, signal, bar, cash, floor, stop_atr, target_atr, step, scale=Decimal(1)):
+    if not scale.is_finite() or not ZERO <= scale <= 1:
+        raise ValueError("Entry scale must be finite and between zero and one")
+    if scale == 0:
+        return None, "risk_block"
     side = 1 if signal.signal == "long" else -1
     stop = bar.open - side * signal.atr * stop_atr
     target = bar.open + side * signal.atr * target_atr if target_atr is not None else None
     if stop <= 0 or (target is not None and target <= 0):
         return None, "invalid_levels"
-    quote = entry_prices(signal.signal, bar.open, stop).size(cash, step)
+    # Scale both sizing limits while preserving actual cash for the daily floor and ledger.
+    quote = entry_prices(signal.signal, bar.open, stop).size(cash * scale, step)
     if quote is None:
         return None, "below_lot"
     if quote.stop_loss >= cash - floor:
@@ -158,8 +163,12 @@ class Replay:
 
 
 def run_account(bars, stop_atr, target_atr=None, *, initial_cash="1000",
-                quantity_step=BTC_STEP, horizon=24, trail_atr=None, cooldown=0):
-    """Use one balance for both directions. A target or trail enables the time exit."""
+                quantity_step=BTC_STEP, horizon=24, trail_atr=None, cooldown=0,
+                entry_scale=None, exit_at_open=False):
+    """Scale entries by entry_scale(start, cash, prior_peak) if supplied.
+
+    With exit_at_open, a fixed stop expires at the open after horizon full bars.
+    """
     initial = positive_decimal(initial_cash, "starting cash")
     step = positive_decimal(quantity_step, "quantity step")
     stop_atr = positive_decimal(stop_atr, "stop ATR")
@@ -171,6 +180,8 @@ def run_account(bars, stop_atr, target_atr=None, *, initial_cash="1000",
             raise ValueError("Choose a target or a trailing stop")
     if not isinstance(cooldown, int) or cooldown < 0:
         raise ValueError("Cooldown must be a nonnegative number of hours")
+    if exit_at_open and (target_atr is not None or trail_atr is not None):
+        raise ValueError("Open expiry requires a fixed stop without a target")
     if len(bars) < 2 or not isinstance(horizon, int) or horizon < 1:
         raise ValueError("Expected at least two bars and a positive integer horizon")
 
@@ -182,18 +193,32 @@ def run_account(bars, stop_atr, target_atr=None, *, initial_cash="1000",
     position = previous = None
     trades, equity = [], []
     for i, bar in enumerate(bars):
+        payment = ZERO
+        expired_id = None
+        if position is not None:
+            # Funding belongs to the carried position even when it expires now.
+            payment = position.charge_funding(bar)
+            cash += payment
+            if exit_at_open and position.bars == horizon:
+                expired_id = position.id
+                crossed = stop_triggered(position.direction, position.stop, bar.open)
+                trade = position.settle(bar, "stop_loss" if crossed else "time_exit", bar.open, cash)
+                trades.append(trade)
+                cash = trade["cash_after"]
+                locked = locked or cash <= floor
+                position = None
+                # This hour has not elapsed yet, so zero cooldown allows a new entry.
+                eligible_at = i + cooldown
+
         # Reconcile a stale day only when flat. Never reset during an overnight hold.
         if position is None and risk_day != bar.timestamp.date() and cash > 0:
             risk_day = bar.timestamp.date()
             floor = daily_equity_floor(cash)
             locked = False
 
-        payment = ZERO
         action = None
+        scale = None
         if position is not None:
-            # Funding at the open applies to positions carried into this hour only.
-            payment = position.charge_funding(bar)
-            cash += payment
             if previous.signal:
                 action = "occupied"
         elif previous and previous.signal:
@@ -202,8 +227,10 @@ def run_account(bars, stop_atr, target_atr=None, *, initial_cash="1000",
             elif i < eligible_at:
                 action = "cooldown"
             else:
+                scale = (Decimal(1) if entry_scale is None else
+                         Decimal(str(entry_scale(bar.timestamp, cash, peak))))
                 position, action = try_open(
-                    len(trades) + 1, previous, bar, cash, floor, stop_atr, target_atr, step
+                    len(trades) + 1, previous, bar, cash, floor, stop_atr, target_atr, step, scale
                 )
                 if position:
                     cash -= position.quote.fee
@@ -230,6 +257,10 @@ def run_account(bars, stop_atr, target_atr=None, *, initial_cash="1000",
             "risk_day": risk_day, "daily_floor": floor, "locked": locked,
             "open_at_close": position is not None,
         })
+        if entry_scale is not None or exit_at_open:
+            equity[-1]["entry_scale"] = scale
+        if exit_at_open:
+            equity[-1]["expired_trade_id"] = expired_id
         previous = bar
 
     fees = sum((t["opening_fee"] + t["closing_fee"] for t in trades), ZERO)
@@ -241,6 +272,8 @@ def run_account(bars, stop_atr, target_atr=None, *, initial_cash="1000",
     policy = "bracket" if target_atr is not None else "stop_only"
     if trail_atr is not None:
         policy = "trailing"
+    if exit_at_open:
+        policy = "stop_and_open_expiry"
     summary = {
         "first_bar": bars[0].timestamp, "last_bar": bars[-1].timestamp,
         "exit_policy": policy,
